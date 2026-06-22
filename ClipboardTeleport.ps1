@@ -247,7 +247,9 @@ function Invoke-ClipboardZipTransfer {
     Write-Host "Transfer complete. Sent $totalLength characters in $chunkIndex chunks." -ForegroundColor Green
     Write-Host "Elapsed time: $($duration.ToString())" -ForegroundColor Green
 } elseif ($Mode -eq 'receiver') {
-    if ($OutputPath) {
+    if (-not $OutputPath -or [string]::IsNullOrWhiteSpace($OutputPath)) {
+        $OutputPath = Read-OutputPathFromUser
+    } else {
         $pathParent = Split-Path -Path $OutputPath -Parent -ErrorAction SilentlyContinue
         if ([string]::IsNullOrWhiteSpace($pathParent)) {
             $pathParent = '.'
@@ -337,6 +339,7 @@ function Invoke-ClipboardZipTransfer {
 }
 }
 
-if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-ClipboardZipTransfer -Mode $Mode -PathToZip $PathToZip -BaseClipboardLength $BaseClipboardLength -OutputPath $OutputPath -ClipboardFile $ClipboardFile
-}
+# Direct invocation example (uncomment to enable auto-run):
+# if ($Mode -or $PathToZip) {
+#     Invoke-ClipboardZipTransfer -Mode $Mode -PathToZip $PathToZip -BaseClipboardLength $BaseClipboardLength -OutputPath $OutputPath -ClipboardFile $ClipboardFile
+# }

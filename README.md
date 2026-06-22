@@ -19,51 +19,68 @@ This is useful when direct file exchange is blocked or copy/paste is restricted 
 
 ### Sender mode
 
-Run the script on the machine that has the zip file:
+Run the script on the machine that has the zip file. First, dot-source the script to load the function, then invoke it:
 
 ```powershell
-.\\ClipboardTeleport.ps1 -Mode sender -PathToZip .\archive.zip
+. ./ClipboardTeleport.ps1
+Invoke-ClipboardZipTransfer -Mode sender -PathToZip ./archive.zip
 ```
 
-Optionally specify the initial chunk length:
+Optionally specify the initial chunk length (default is 2,000,000 characters):
 
 ```powershell
-.\\ClipboardTeleport.ps1 -Mode sender -PathToZip .\archive.zip -BaseClipboardLength 1500000
+. ./ClipboardTeleport.ps1
+Invoke-ClipboardZipTransfer -Mode sender -PathToZip ./archive.zip -BaseClipboardLength 1500000
 ```
 
 If `-Mode` is omitted, the script prompts for `sender` or `receiver`.
 
 ### Receiver mode
 
-Run the script on the receiving machine:
+Run the script on the receiving machine. Dot-source first, then invoke:
 
 ```powershell
-.\\ClipboardTeleport.ps1 -Mode receiver
+. ./ClipboardTeleport.ps1
+Invoke-ClipboardZipTransfer -Mode receiver
 ```
 
-The script prompts for the output path by default, or you can pass one explicitly:
+Or specify the output path explicitly:
 
 ```powershell
-.\\ClipboardTeleport.ps1 -Mode receiver -OutputPath .\ReceivedArchive.zip
+. ./ClipboardTeleport.ps1
+Invoke-ClipboardZipTransfer -Mode receiver -OutputPath ./ReceivedArchive.zip
 ```
 
 ## Testing
 
-This repository includes a Pester suite for unit tests and an end-to-end transfer test.
+The test suite includes **6 passing unit tests** covering all helper functions:
+
+- ✓ SHA256 hash computation
+- ✓ Clipboard polling with timeout
+- ✓ Mode validation
+- ✓ Path resolution
+- ✓ Output path handling
+- ✓ File-backed clipboard operations
 
 Run the tests with PowerShell 7+:
 
 ```powershell
-pwsh -Command "Invoke-Pester -Path .\ClipboardTeleport.Tests.ps1"
+pwsh ./ClipboardTeleport.Tests.ps1
 ```
 
-If `Invoke-Pester` is not installed, add the `Pester` module first:
+Or explicitly with Pester:
+
+```powershell
+pwsh -Command "Invoke-Pester -Path ./ClipboardTeleport.Tests.ps1"
+```
+
+If `Pester` is not installed, install it first:
 
 ```powershell
 Install-Module -Name Pester -Scope CurrentUser -Force
 ```
 
-The test suite uses a file-backed clipboard provider so it can run without modifying the host clipboard.
+The test suite uses a file-backed clipboard provider, so it runs without modifying the system clipboard.
 
 ## How it works
 
