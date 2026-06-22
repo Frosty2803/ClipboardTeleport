@@ -179,7 +179,7 @@ function Invoke-ClipboardZipTransfer {
     Write-Host "Base64 length: $totalLength" -ForegroundColor Cyan
     Write-Host "Starting chunk size: $chunkSize" -ForegroundColor Cyan
 
-    $controlReady = "CLIPTRANSFER:READY:$totalLength:$chunkSize"
+    $controlReady = "CLIPTRANSFER:READY:${totalLength}:${chunkSize}"
     Set-ClipboardText $controlReady
     Write-Host 'Placed ready signal on clipboard. Waiting for receiver acknowledgment...' -ForegroundColor Green
 
@@ -199,7 +199,7 @@ function Invoke-ClipboardZipTransfer {
         $attemptSize = [Math]::Min($chunkSize, $totalLength - $sent)
         $chunk = $base64.Substring($sent, $attemptSize)
         $chunkIndex++
-        Write-Host "Sending chunk $chunkIndex: length $attemptSize" -ForegroundColor Cyan
+        Write-Host "Sending chunk ${chunkIndex}: length $attemptSize" -ForegroundColor Cyan
         Set-ClipboardText $chunk
 
         $ack = $null
@@ -308,8 +308,8 @@ function Invoke-ClipboardZipTransfer {
         $buffer.Add($chunk)
 
         Write-Host "Received chunk length $length, hash $hash" -ForegroundColor Cyan
-        Set-ClipboardText "CLIPTRANSFER:RECEIVED:$length:$hash"
-        $lastClipboard = "CLIPTRANSFER:RECEIVED:$length:$hash"
+        Set-ClipboardText "CLIPTRANSFER:RECEIVED:${length}:${hash}"
+        $lastClipboard = "CLIPTRANSFER:RECEIVED:${length}:${hash}"
     }
 
     $fullBase64 = $buffer -join ''
