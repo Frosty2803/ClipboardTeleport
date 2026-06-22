@@ -38,14 +38,20 @@ Describe 'ClipboardTeleport helper functions' {
         Wait-UntilClipboardChanges -Previous 'same' -TimeoutSeconds 5 -PollMilliseconds 10 | Should -Be 'changed'
     }
 
-    It 'reads mode from user after invalid response' {
-        $responses = [System.Collections.Generic.Queue[string]]::new()
-        $responses.Enqueue('bad')
-        $responses.Enqueue('receiver')
-
-        Mock Read-Host {
-            $responses.Dequeue()
+    It 'returns sender when Enter is pressed with no navigation' {
+        Mock Read-ConsoleKey {
+            [System.ConsoleKeyInfo]::new([char]13, [System.ConsoleKey]::Enter, $false, $false, $false)
         }
+
+        Read-ModeFromUser | Should -Be 'sender'
+    }
+
+    It 'returns receiver when DownArrow then Enter is pressed' {
+        $keys = [System.Collections.Generic.Queue[System.ConsoleKeyInfo]]::new()
+        $keys.Enqueue([System.ConsoleKeyInfo]::new([char]0,  [System.ConsoleKey]::DownArrow, $false, $false, $false))
+        $keys.Enqueue([System.ConsoleKeyInfo]::new([char]13, [System.ConsoleKey]::Enter,     $false, $false, $false))
+
+        Mock Read-ConsoleKey { $keys.Dequeue() }
 
         Read-ModeFromUser | Should -Be 'receiver'
     }
@@ -58,13 +64,6 @@ Describe 'ClipboardTeleport helper functions' {
         Read-PathFromUser | Should -Be 'C:\temp\test.zip'
     }
 
-    It 'returns the configured output path when user enters blank' {
-        $global:OutputPath = 'ReceivedFromClipboard.zip'
-        Mock Read-Host { '' }
-
-        Read-OutputPathFromUser | Should -Be 'ReceivedFromClipboard.zip'
-    }
-
     It 'uses a file-backed clipboard when ClipboardFile is set' {
         $clipboardFile = Join-Path $scriptDir 'ClipboardTeleport.temp.clip'
         Remove-Item -Path $clipboardFile -ErrorAction SilentlyContinue
@@ -74,5 +73,102 @@ Describe 'ClipboardTeleport helper functions' {
         Get-ClipboardText | Should -Be 'clipboard-content'
 
         Remove-Item -Path $clipboardFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Describe 'ClipboardTeleport end-to-end transfer' {
+    It 'transfers a file between a sender shell and a receiver shell via ClipboardFile' {
+        $clipboardFile = Join-Path $scriptDir 'e2e-test.clip'
+        $sourceFile    = Join-Path $scriptDir 'e2e-source.tmp'
+        $receivedFile  = Join-Path $scriptDir 'e2e-received.tmp'
+        $testBytes     = [System.Text.Encoding]::UTF8.GetBytes('Hello, ClipboardTeleport! End-to-end test.')
+
+        [System.IO.File]::WriteAllBytes($sourceFile, $testBytes)
+        Remove-Item $clipboardFile, $receivedFile -ErrorAction SilentlyContinue
+
+        $receiverJob = Start-Job -ScriptBlock {
+            param($sp, $cf, $op)
+            . $sp
+            Invoke-ClipboardFileTransfer -Mode receiver -ClipboardFile $cf -OutputPath $op
+        } -ArgumentList $scriptPath, $clipboardFile, $receivedFile
+
+        Start-Sleep -Milliseconds 300
+
+        $senderJob = Start-Job -ScriptBlock {
+            param($sp, $pf, $cf)
+            . $sp
+            Invoke-ClipboardFileTransfer -Mode sender -PathToFile $pf -ClipboardFile $cf -BaseClipboardLength 4096
+        } -ArgumentList $scriptPath, $sourceFile, $clipboardFile
+
+        try {
+            $null = Wait-Job -Job $senderJob, $receiverJob -Timeout 30
+
+            Write-Host '--- sender output ---' -ForegroundColor Cyan
+            $senderJob.ChildJobs[0].Information  | ForEach-Object { Write-Host $_.MessageData }
+            $senderJob.ChildJobs[0].Error        | ForEach-Object { Write-Host "ERROR: $_" -ForegroundColor Red }
+
+            Write-Host '--- receiver output ---' -ForegroundColor Cyan
+            $receiverJob.ChildJobs[0].Information | ForEach-Object { Write-Host $_.MessageData }
+            $receiverJob.ChildJobs[0].Error       | ForEach-Object { Write-Host "ERROR: $_" -ForegroundColor Red }
+
+            $senderJob.State   | Should -Be 'Completed'
+            $receiverJob.State | Should -Be 'Completed'
+            Test-Path $receivedFile | Should -BeTrue
+            [System.IO.File]::ReadAllBytes($receivedFile) | Should -Be $testBytes
+        } finally {
+            Stop-Job   $senderJob, $receiverJob -ErrorAction SilentlyContinue
+            Remove-Job $senderJob, $receiverJob -Force -ErrorAction SilentlyContinue
+            Remove-Item $sourceFile, $clipboardFile, $receivedFile -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'transfers a multi-chunk binary file across many sequence numbers' {
+        $clipboardFile = Join-Path $scriptDir 'e2e-multi.clip'
+        $sourceFile    = Join-Path $scriptDir 'e2e-multi-source.bin'
+        $receivedFile  = Join-Path $scriptDir 'e2e-multi-received.bin'
+
+        # ~6 KB of pseudo-random bytes => base64 ~8 KB; with a 1024-char chunk
+        # the transfer spans roughly 8 sequence numbers.
+        $rng = [System.Random]::new(1234)
+        $testBytes = New-Object byte[] 6144
+        $rng.NextBytes($testBytes)
+
+        [System.IO.File]::WriteAllBytes($sourceFile, $testBytes)
+        Remove-Item $clipboardFile, $receivedFile -ErrorAction SilentlyContinue
+
+        $receiverJob = Start-Job -ScriptBlock {
+            param($sp, $cf, $op)
+            . $sp
+            Invoke-ClipboardFileTransfer -Mode receiver -ClipboardFile $cf -OutputPath $op
+        } -ArgumentList $scriptPath, $clipboardFile, $receivedFile
+
+        Start-Sleep -Milliseconds 300
+
+        $senderJob = Start-Job -ScriptBlock {
+            param($sp, $pf, $cf)
+            . $sp
+            Invoke-ClipboardFileTransfer -Mode sender -PathToFile $pf -ClipboardFile $cf -BaseClipboardLength 1024
+        } -ArgumentList $scriptPath, $sourceFile, $clipboardFile
+
+        try {
+            $null = Wait-Job -Job $senderJob, $receiverJob -Timeout 60
+
+            Write-Host '--- sender output ---' -ForegroundColor Cyan
+            $senderJob.ChildJobs[0].Information  | ForEach-Object { Write-Host $_.MessageData }
+            $senderJob.ChildJobs[0].Error        | ForEach-Object { Write-Host "ERROR: $_" -ForegroundColor Red }
+
+            Write-Host '--- receiver output ---' -ForegroundColor Cyan
+            $receiverJob.ChildJobs[0].Information | ForEach-Object { Write-Host $_.MessageData }
+            $receiverJob.ChildJobs[0].Error       | ForEach-Object { Write-Host "ERROR: $_" -ForegroundColor Red }
+
+            $senderJob.State   | Should -Be 'Completed'
+            $receiverJob.State | Should -Be 'Completed'
+            Test-Path $receivedFile | Should -BeTrue
+            [System.IO.File]::ReadAllBytes($receivedFile) | Should -Be $testBytes
+        } finally {
+            Stop-Job   $senderJob, $receiverJob -ErrorAction SilentlyContinue
+            Remove-Job $senderJob, $receiverJob -Force -ErrorAction SilentlyContinue
+            Remove-Item $sourceFile, $clipboardFile, $receivedFile -ErrorAction SilentlyContinue
+        }
     }
 }

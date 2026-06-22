@@ -1,54 +1,58 @@
 <#
 .SYNOPSIS
-Transfers a zip archive between two machines via clipboard text chunks.
+Transfers a file between two machines via clipboard text chunks.
 
 .DESCRIPTION
-This script supports sender and receiver modes. The sender reads a zip file, converts it to base64,
+This script supports sender and receiver modes. The sender reads a file, converts it to base64,
 and transfers it in clipboard-friendly chunks. The receiver polls the clipboard, waits for the
-ready signal, reads each chunk, verifies it, and writes the reconstructed zip to disk.
+ready signal, reads each chunk, verifies it, and writes the reconstructed file to disk.
 
 .PARAMETER Mode
 Either 'sender' or 'receiver'. If omitted, the script prompts the user.
 
-.PARAMETER PathToZip
-Sender-only. Path to the zip file to send.
+.PARAMETER PathToFile
+Sender-only. Path to the file to send.
 
 .PARAMETER BaseClipboardLength
 Suggested chunk length in characters. Default is 2,000,000.
 
 .PARAMETER OutputPath
-Receiver-only. Optional output path for the received zip file. Defaults to 'ReceivedFromClipboard.zip'.
+Receiver-only. Optional output path for the received file. Defaults to the original filename sent by the sender.
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('sender','receiver')]
     [string]$Mode,
 
-    [string]$PathToZip,
+    [string]$PathToFile,
 
     [ValidateRange(1024, 7000000)]
     [int]$BaseClipboardLength = 2000000,
 
-    [string]$OutputPath = "ReceivedFromClipboard.zip",
+    [string]$OutputPath,
 
     [string]$ClipboardFile
 )
 
-function Get-ClipboardText {
-    try {
-        if ($ClipboardFile) {
-            if (-not (Test-Path -Path $ClipboardFile)) {
-                return ''
-            }
-            return Get-Content -Path $ClipboardFile -Raw -ErrorAction Stop
-        }
+$script:clipboardBackend =
+    if     (Get-Command wl-paste -ErrorAction SilentlyContinue) { 'wl'    }
+    elseif (Get-Command xclip   -ErrorAction SilentlyContinue) { 'xclip' }
+    elseif (Get-Command xsel    -ErrorAction SilentlyContinue) { 'xsel'  }
+    else                                                         { 'pwsh'  }
 
-        return Get-Clipboard -TextFormatType Text -ErrorAction Stop
-    } catch {
-        if ($ClipboardFile) {
-            return Get-Content -Path $ClipboardFile -Raw -ErrorAction Stop
+function Get-ClipboardText {
+    if ($ClipboardFile) {
+        if (-not (Test-Path -Path $ClipboardFile)) { return '' }
+        return Get-Content -Path $ClipboardFile -Raw -ErrorAction Stop
+    }
+    switch ($script:clipboardBackend) {
+        'wl'    { return [string](wl-paste --no-newline 2>$null) }
+        'xclip' { return [string](xclip -selection clipboard -o 2>$null) }
+        'xsel'  { return [string](xsel --clipboard --output 2>$null) }
+        default {
+            try   { return ([string](Get-Clipboard -TextFormatType Text -ErrorAction Stop)).TrimEnd() }
+            catch { return ([string](Get-Clipboard -ErrorAction Stop)).TrimEnd() }
         }
-        return Get-Clipboard -ErrorAction Stop
     }
 }
 
@@ -58,8 +62,12 @@ function Set-ClipboardText {
         Set-Content -Path $ClipboardFile -Value $Value -NoNewline -Force -ErrorAction Stop
         return
     }
-
-    Set-Clipboard -Value $Value -ErrorAction Stop
+    switch ($script:clipboardBackend) {
+        'wl'    { $Value | wl-copy }
+        'xclip' { $Value | xclip -selection clipboard }
+        'xsel'  { $Value | xsel --clipboard --input }
+        default { Set-Clipboard -Value $Value -ErrorAction Stop }
+    }
 }
 
 function Get-HashString {
@@ -96,19 +104,44 @@ function Wait-UntilClipboardChanges {
     throw "Clipboard did not change within $TimeoutSeconds seconds."
 }
 
+function Read-ConsoleKey {
+    return [Console]::ReadKey($true)
+}
+
 function Read-ModeFromUser {
-    while ($true) {
-        $answer = Read-Host 'Choose mode: sender or receiver'
-        if ($answer -match '^(sender|receiver)$') {
-            return $answer
+    $options = @('sender', 'receiver')
+    $selected = 0
+
+    Write-Host 'Choose mode (arrow keys to select, Enter to confirm):' -ForegroundColor Cyan
+
+    $renderMenu = {
+        param([bool]$redraw)
+        if ($redraw) {
+            Write-Host -NoNewline "`e[$($options.Count)A"
         }
-        Write-Host 'Please enter either sender or receiver.' -ForegroundColor Yellow
+        for ($i = 0; $i -lt $options.Count; $i++) {
+            $prefix = if ($i -eq $selected) { '  > ' } else { '    ' }
+            $color  = if ($i -eq $selected) { 'Green' } else { 'Gray' }
+            Write-Host "`e[2K${prefix}$($options[$i])" -ForegroundColor $color
+        }
+    }
+
+    & $renderMenu $false
+
+    while ($true) {
+        $key = Read-ConsoleKey
+        switch ($key.Key) {
+            'UpArrow'   { $selected = ($selected - 1 + $options.Count) % $options.Count }
+            'DownArrow' { $selected = ($selected + 1) % $options.Count }
+            'Enter'     { return $options[$selected] }
+        }
+        & $renderMenu $true
     }
 }
 
 function Read-PathFromUser {
     while ($true) {
-        $path = Read-Host 'Enter path to zip file to send'
+        $path = Read-Host 'Enter path to file to send'
         if ([string]::IsNullOrWhiteSpace($path)) { continue }
         $resolved = Resolve-Path -Path $path -ErrorAction SilentlyContinue
         if ($resolved) {
@@ -118,31 +151,74 @@ function Read-PathFromUser {
     }
 }
 
-function Read-OutputPathFromUser {
-    $value = Read-Host "Enter output path for received zip file [$OutputPath]"
-    if ([string]::IsNullOrWhiteSpace($value)) {
-        return $OutputPath
-    }
-    return $value
-}
-
 function Break-IfCancelled {
     if ($Host.PrivateData -and $Host.UI.RawUI.KeyAvailable) {
         # no-op placeholder for compatibility; direct cancellation is handled by user closing window.
     }
 }
 
-function Invoke-ClipboardZipTransfer {
+function Get-MessageSeq {
+    # All protocol messages have the form CLIPTRANSFER:<TYPE>:<SEQ>:...
+    # Returns the sequence number, or -1 if the text is not a recognizable message.
+    param([string]$Message)
+    $parts = $Message -split ':', 4
+    if ($parts.Length -ge 3) {
+        $n = 0
+        if ([int]::TryParse($parts[2], [ref]$n)) { return $n }
+    }
+    return -1
+}
+
+function Send-MessageAndAwaitAck {
+    <#
+    Writes $Message to the clipboard and waits until the peer publishes
+    CLIPTRANSFER:ACK:<Seq>. Because a shared single-cell clipboard can drop
+    updates (one side overwrites the other before it is read), the message is
+    periodically re-asserted until the matching ack appears. This makes the
+    handshake self-healing against lost updates over laggy clipboards (Citrix).
+    #>
+    param(
+        [string]$Message,
+        [int]$Seq,
+        [int]$TimeoutSeconds = 180,
+        [int]$ResendMilliseconds = 2000,
+        [int]$PollMilliseconds = 300
+    )
+
+    Set-ClipboardText $Message
+    $overall = [System.Diagnostics.Stopwatch]::StartNew()
+    $sinceResend = [System.Diagnostics.Stopwatch]::StartNew()
+
+    while ($overall.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        Start-Sleep -Milliseconds $PollMilliseconds
+
+        $current = ''
+        try { $current = Get-ClipboardText } catch { continue }
+
+        if ($current -like 'CLIPTRANSFER:ACK:*' -and (Get-MessageSeq $current) -eq $Seq) {
+            return $current
+        }
+
+        if ($sinceResend.Elapsed.TotalMilliseconds -ge $ResendMilliseconds) {
+            Set-ClipboardText $Message
+            $sinceResend.Restart()
+        }
+    }
+
+    throw "Timed out waiting for acknowledgement of message seq $Seq."
+}
+
+function Invoke-ClipboardFileTransfer {
     param(
         [ValidateSet('sender','receiver')]
         [string]$Mode,
 
-        [string]$PathToZip,
+        [string]$PathToFile,
 
         [ValidateRange(1024, 7000000)]
         [int]$BaseClipboardLength = 2000000,
 
-        [string]$OutputPath = "ReceivedFromClipboard.zip",
+        [string]$OutputPath,
 
         [string]$ClipboardFile
     )
@@ -158,188 +234,200 @@ function Invoke-ClipboardZipTransfer {
     }
 
     if ($Mode -eq 'sender') {
-    if (-not $PathToZip) {
-        $PathToZip = Read-PathFromUser
-    }
-
-    if (-not (Test-Path -LiteralPath $PathToZip -PathType Leaf)) {
-        throw "The file path '$PathToZip' does not exist or is not a file."
-    }
-
-    $zipPath = Resolve-Path -Path $PathToZip
-    $bytes = [System.IO.File]::ReadAllBytes($zipPath.Path)
-    $base64 = [System.Convert]::ToBase64String($bytes)
-    $totalLength = $base64.Length
-    $chunkSize = [Math]::Min($BaseClipboardLength, $totalLength)
-    $sent = 0
-    $chunkIndex = 0
-
-    Write-Host "Sender mode initialized." -ForegroundColor Cyan
-    Write-Host "Zip file: $($zipPath.Path)" -ForegroundColor Cyan
-    Write-Host "Base64 length: $totalLength" -ForegroundColor Cyan
-    Write-Host "Starting chunk size: $chunkSize" -ForegroundColor Cyan
-
-    $controlReady = "CLIPTRANSFER:READY:${totalLength}:${chunkSize}"
-    Set-ClipboardText $controlReady
-    Write-Host 'Placed ready signal on clipboard. Waiting for receiver acknowledgment...' -ForegroundColor Green
-
-    $startTime = Get-Date
-    $lastClipboard = $controlReady
-    while ($true) {
-        $clipboardText = Wait-UntilClipboardChanges -Previous $lastClipboard -TimeoutSeconds 120
-        if ($clipboardText -eq 'CLIPTRANSFER:RECEIVER_READY') {
-            Write-Host 'Receiver acknowledged readiness. Beginning transfer...' -ForegroundColor Green
-            $lastClipboard = $clipboardText
-            break
+        if (-not $PathToFile) {
+            $PathToFile = Read-PathFromUser
         }
-        $lastClipboard = $clipboardText
-    }
 
-    while ($sent -lt $totalLength) {
-        $attemptSize = [Math]::Min($chunkSize, $totalLength - $sent)
-        $chunk = $base64.Substring($sent, $attemptSize)
-        $chunkIndex++
-        Write-Host "Sending chunk ${chunkIndex}: length $attemptSize" -ForegroundColor Cyan
-        Set-ClipboardText $chunk
+        if (-not (Test-Path -LiteralPath $PathToFile -PathType Leaf)) {
+            throw "The file path '$PathToFile' does not exist or is not a file."
+        }
 
-        $ack = $null
-        $waitStart = Get-Date
-        while ($true) {
-            $clipboardText = Wait-UntilClipboardChanges -Previous $chunk -TimeoutSeconds 120
-            if ($clipboardText -like 'CLIPTRANSFER:RECEIVED:*') {
-                $ack = $clipboardText
-                break
+        $filePath = Resolve-Path -Path $PathToFile
+        $fileName = Split-Path -Leaf $filePath.Path
+        $bytes = [System.IO.File]::ReadAllBytes($filePath.Path)
+        $base64 = [System.Convert]::ToBase64String($bytes)
+        $totalLength = $base64.Length
+        $chunkSize = [Math]::Min($BaseClipboardLength, $totalLength)
+        $sent = 0
+
+        Write-Host "Sender mode initialized." -ForegroundColor Cyan
+        Write-Host "File: $($filePath.Path)" -ForegroundColor Cyan
+        Write-Host "Base64 length: $totalLength" -ForegroundColor Cyan
+        Write-Host "Starting chunk size: $chunkSize" -ForegroundColor Cyan
+
+        $startTime = Get-Date
+
+        # Handshake (seq 0): announce total length, chunk size and file name.
+        $readyMsg = "CLIPTRANSFER:READY:0:${totalLength}:${chunkSize}:${fileName}"
+        Write-Host 'Placed ready signal on clipboard. Waiting for receiver...' -ForegroundColor Green
+        [void](Send-MessageAndAwaitAck -Message $readyMsg -Seq 0 -TimeoutSeconds 300)
+        Write-Host 'Receiver acknowledged. Beginning transfer...' -ForegroundColor Green
+
+        # Data chunks use seq 1..N. Each carries its own SHA-256 so the receiver
+        # only acks intact chunks; an unacked chunk is re-sent (and shrunk if it
+        # keeps failing).
+        $seq = 1
+        while ($sent -lt $totalLength) {
+            $attemptSize = [Math]::Min($chunkSize, $totalLength - $sent)
+            $payload = $base64.Substring($sent, $attemptSize)
+            $hash = Get-HashString $payload
+            $msg = "CLIPTRANSFER:DATA:${seq}:${hash}:${payload}"
+            Write-Host "Sending chunk ${seq}: length $attemptSize" -ForegroundColor Cyan
+
+            $acked = $false
+            while (-not $acked) {
+                try {
+                    [void](Send-MessageAndAwaitAck -Message $msg -Seq $seq -TimeoutSeconds 30)
+                    $acked = $true
+                } catch {
+                    $newSize = [Math]::Max(1024, [int]([Math]::Floor($chunkSize * 0.9)))
+                    if ($newSize -ge $chunkSize) {
+                        throw "Chunk seq $seq was not acknowledged and the chunk size is already minimal."
+                    }
+                    $chunkSize = $newSize
+                    $attemptSize = [Math]::Min($chunkSize, $totalLength - $sent)
+                    $payload = $base64.Substring($sent, $attemptSize)
+                    $hash = Get-HashString $payload
+                    $msg = "CLIPTRANSFER:DATA:${seq}:${hash}:${payload}"
+                    Write-Host "No acknowledgement; reducing chunk size to $chunkSize and retrying seq $seq." -ForegroundColor Yellow
+                }
             }
-            # If the receiver resets to ready or done unexpectedly, continue waiting.
-            $chunk = $clipboardText
-        }
 
-        if (-not $ack) {
-            throw 'Failed to receive acknowledgement from receiver.'
-        }
-
-        $ackParts = $ack.Split(':')
-        if ($ackParts.Length -lt 4) {
-            Write-Host "Invalid acknowledgement format: $ack" -ForegroundColor Yellow
-            $chunkSize = [Math]::Max(1024, [int]([Math]::Floor($chunkSize * 0.9)))
-            Write-Host "Reducing chunk size to $chunkSize and retrying." -ForegroundColor Yellow
-            continue
-        }
-
-        $receivedLength = [int]$ackParts[2]
-        $receivedHash = $ackParts[3]
-        $computedHash = Get-HashString $chunk
-
-        if ($receivedLength -eq $attemptSize -and $receivedHash -eq $computedHash) {
             $sent += $attemptSize
-            Write-Host "Chunk $chunkIndex confirmed. Total sent: $sent / $totalLength" -ForegroundColor Green
-            $lastClipboard = $ack
-            continue
+            Write-Host "Chunk $seq confirmed. Total sent: $sent / $totalLength" -ForegroundColor Green
+            $seq++
         }
 
-        Write-Host "Receiver reported mismatch (expected $attemptSize, got $receivedLength or hash mismatch)." -ForegroundColor Yellow
-        $chunkSize = [Math]::Max(1024, [int]([Math]::Floor($chunkSize * 0.9)))
-        Write-Host "Reducing chunk size to $chunkSize and retrying current chunk." -ForegroundColor Yellow
-    }
-
-    Set-ClipboardText 'CLIPTRANSFER:DONE'
-    $duration = (Get-Date) - $startTime
-    Write-Host "Transfer complete. Sent $totalLength characters in $chunkIndex chunks." -ForegroundColor Green
-    Write-Host "Elapsed time: $($duration.ToString())" -ForegroundColor Green
-} elseif ($Mode -eq 'receiver') {
-    if (-not $OutputPath -or [string]::IsNullOrWhiteSpace($OutputPath)) {
-        $OutputPath = Read-OutputPathFromUser
-    } else {
-        $pathParent = Split-Path -Path $OutputPath -Parent -ErrorAction SilentlyContinue
-        if ([string]::IsNullOrWhiteSpace($pathParent)) {
-            $pathParent = '.'
-        }
-
-        $resolvedParent = Resolve-Path -Path $pathParent -ErrorAction SilentlyContinue
-        if ($resolvedParent) {
-            $OutputPath = Join-Path $resolvedParent.Path (Split-Path -Path $OutputPath -Leaf)
-        } else {
-            $OutputPath = Join-Path '.' (Split-Path -Path $OutputPath -Leaf)
-        }
-
-        if (-not $OutputPath) { $OutputPath = 'ReceivedFromClipboard.zip' }
-    }
-
-    Write-Host "Receiver mode initialized. Output file: $OutputPath" -ForegroundColor Cyan
-
-    $buffer = New-Object System.Collections.Generic.List[string]
-    $lastClipboard = ''
-    $waitingForReady = $true
-    $expectedTotalLength = 0
-    $startTime = Get-Date
-    Write-Host 'Waiting for sender ready signal...' -ForegroundColor Green
-
-    while ($true) {
-        $clipboardText = Wait-UntilClipboardChanges -Previous $lastClipboard -TimeoutSeconds 120
-        if ($clipboardText -like 'CLIPTRANSFER:READY:*') {
-            $readyParts = $clipboardText.Split(':')
-            if ($readyParts.Length -ge 4) {
-                $expectedTotalLength = [int]$readyParts[2]
-                $requestedChunkSize = [int]$readyParts[3]
-                Write-Host "Sender ready. Total base64 length: $expectedTotalLength, initial chunk: $requestedChunkSize" -ForegroundColor Green
-                Set-ClipboardText 'CLIPTRANSFER:RECEIVER_READY'
-                $waitingForReady = $false
-                $lastClipboard = 'CLIPTRANSFER:RECEIVER_READY'
-                break
-            }
-        }
-        $lastClipboard = $clipboardText
-    }
-
-    while ($true) {
-        $clipboardText = Wait-UntilClipboardChanges -Previous $lastClipboard -TimeoutSeconds 180
-        $lastClipboard = $clipboardText
-
-        if ($clipboardText -eq 'CLIPTRANSFER:DONE') {
-            Write-Host 'Sender indicated transfer complete.' -ForegroundColor Green
-            break
-        }
-
-        if ($clipboardText -like 'CLIPTRANSFER:*') {
-            continue
-        }
-
-        $chunk = $clipboardText
-        $length = $chunk.Length
-        $hash = Get-HashString $chunk
-        $buffer.Add($chunk)
-
-        Write-Host "Received chunk length $length, hash $hash" -ForegroundColor Cyan
-        Set-ClipboardText "CLIPTRANSFER:RECEIVED:${length}:${hash}"
-        $lastClipboard = "CLIPTRANSFER:RECEIVED:${length}:${hash}"
-    }
-
-    $fullBase64 = $buffer -join ''
-    if ($fullBase64.Length -ne $expectedTotalLength -and $expectedTotalLength -gt 0) {
-        Write-Host "Warning: expected total length $expectedTotalLength but assembled $($fullBase64.Length)." -ForegroundColor Yellow
-    }
-
-    $outputFolder = Split-Path -Path $OutputPath -Parent
-    if (-not [System.IO.Directory]::Exists($outputFolder)) {
-        [System.IO.Directory]::CreateDirectory($outputFolder) | Out-Null
-    }
-
-    try {
-        $binary = [System.Convert]::FromBase64String($fullBase64)
-        [System.IO.File]::WriteAllBytes($OutputPath, $binary)
+        # Completion (final seq). Waiting for its ack guarantees the receiver
+        # saw DONE before we exit, so the last message is never lost.
+        $doneMsg = "CLIPTRANSFER:DONE:${seq}"
+        [void](Send-MessageAndAwaitAck -Message $doneMsg -Seq $seq -TimeoutSeconds 60)
         $duration = (Get-Date) - $startTime
-        Write-Host "Received file written to $OutputPath" -ForegroundColor Green
-        Write-Host "Total base64 length: $($fullBase64.Length)" -ForegroundColor Green
+        Write-Host "Transfer complete. Sent $totalLength characters in $($seq - 1) chunks." -ForegroundColor Green
         Write-Host "Elapsed time: $($duration.ToString())" -ForegroundColor Green
-    } catch {
-        throw "Failed to decode or write output file: $($_.Exception.Message)"
+    } elseif ($Mode -eq 'receiver') {
+        Write-Host "Receiver mode initialized." -ForegroundColor Cyan
+
+        $buffer = New-Object System.Collections.Generic.List[string]
+        $expectedTotalLength = 0
+        $startTime = Get-Date
+
+        # Sequence tracking: process a message only when its seq matches the one
+        # we expect next; re-ack a duplicate of the last processed seq (the
+        # sender re-sends when our ack was lost). This makes the stream robust to
+        # dropped clipboard updates in either direction.
+        $expectedSeq = 0
+        $lastAckSeq = -1
+        $lastAck = ''
+        $completed = $false
+
+        Write-Host 'Waiting for sender...' -ForegroundColor Green
+
+        while (-not $completed) {
+            $current = ''
+            try { $current = Get-ClipboardText } catch { Start-Sleep -Milliseconds 300; continue }
+
+            $seq = Get-MessageSeq $current
+
+            if ($current -like 'CLIPTRANSFER:READY:*' -and $seq -eq $expectedSeq) {
+                $parts = $current -split ':', 6
+                if ($parts.Length -ge 6) {
+                    $expectedTotalLength = [int]$parts[3]
+                    $requestedChunkSize = [int]$parts[4]
+                    $senderFileName = $parts[5]
+
+                    if (-not $OutputPath) {
+                        $OutputPath = Join-Path '.' $senderFileName
+                    } else {
+                        $pathParent = Split-Path -Path $OutputPath -Parent -ErrorAction SilentlyContinue
+                        if ([string]::IsNullOrWhiteSpace($pathParent)) { $pathParent = '.' }
+                        $resolvedParent = Resolve-Path -Path $pathParent -ErrorAction SilentlyContinue
+                        if ($resolvedParent) {
+                            $OutputPath = Join-Path $resolvedParent.Path (Split-Path -Path $OutputPath -Leaf)
+                        } else {
+                            $OutputPath = Join-Path '.' (Split-Path -Path $OutputPath -Leaf)
+                        }
+                    }
+
+                    Write-Host "Sender ready. File: $senderFileName, total base64: $expectedTotalLength, chunk: $requestedChunkSize" -ForegroundColor Green
+                    Write-Host "Saving to: $OutputPath" -ForegroundColor Green
+                    $lastAckSeq = $expectedSeq
+                    $lastAck = "CLIPTRANSFER:ACK:${lastAckSeq}"
+                    Set-ClipboardText $lastAck
+                    $expectedSeq++
+                }
+            }
+            elseif ($current -like 'CLIPTRANSFER:DATA:*' -and $seq -eq $expectedSeq) {
+                $parts = $current -split ':', 5
+                if ($parts.Length -ge 5) {
+                    $hash = $parts[3]
+                    $payload = $parts[4]
+                    if ((Get-HashString $payload) -eq $hash) {
+                        $buffer.Add($payload)
+                        Write-Host "Received chunk $seq length $($payload.Length)" -ForegroundColor Cyan
+                        $lastAckSeq = $expectedSeq
+                        $lastAck = "CLIPTRANSFER:ACK:${lastAckSeq}"
+                        Set-ClipboardText $lastAck
+                        $expectedSeq++
+                    }
+                    # Bad hash: do not ack; the sender will re-send this seq.
+                }
+            }
+            elseif ($current -like 'CLIPTRANSFER:DONE:*' -and $seq -eq $expectedSeq) {
+                Write-Host 'Sender indicated transfer complete.' -ForegroundColor Green
+                $lastAckSeq = $expectedSeq
+                $lastAck = "CLIPTRANSFER:ACK:${lastAckSeq}"
+                Set-ClipboardText $lastAck
+                $completed = $true
+            }
+            elseif ($seq -eq $lastAckSeq -and $lastAck -and
+                    ($current -like 'CLIPTRANSFER:READY:*' -or $current -like 'CLIPTRANSFER:DATA:*' -or $current -like 'CLIPTRANSFER:DONE:*')) {
+                # Sender re-sent an already-processed message: our ack was lost. Re-assert it.
+                Set-ClipboardText $lastAck
+            }
+
+            if (-not $completed) { Start-Sleep -Milliseconds 300 }
+        }
+
+        $fullBase64 = $buffer -join ''
+        if ($fullBase64.Length -ne $expectedTotalLength -and $expectedTotalLength -gt 0) {
+            Write-Host "Warning: expected total length $expectedTotalLength but assembled $($fullBase64.Length)." -ForegroundColor Yellow
+        }
+
+        $outputFolder = Split-Path -Path $OutputPath -Parent
+        if ($outputFolder -and -not [System.IO.Directory]::Exists($outputFolder)) {
+            [System.IO.Directory]::CreateDirectory($outputFolder) | Out-Null
+        }
+
+        try {
+            $binary = [System.Convert]::FromBase64String($fullBase64)
+            [System.IO.File]::WriteAllBytes($OutputPath, $binary)
+            $duration = (Get-Date) - $startTime
+            Write-Host "Received file written to $OutputPath" -ForegroundColor Green
+            Write-Host "Total base64 length: $($fullBase64.Length)" -ForegroundColor Green
+            Write-Host "Elapsed time: $($duration.ToString())" -ForegroundColor Green
+        } catch {
+            throw "Failed to decode or write output file: $($_.Exception.Message)"
+        }
+
+        # Tail guard: the sender keeps re-sending DONE until it sees our ack.
+        # Linger briefly, re-asserting the final ack, so a dropped final ack
+        # doesn't make the sender error out after we already have the file.
+        $linger = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($linger.Elapsed.TotalSeconds -lt 5) {
+            Set-ClipboardText $lastAck
+            Start-Sleep -Milliseconds 500
+        }
+    } else {
+        throw "Unknown mode '$Mode'. Use sender or receiver."
     }
-} else {
-    throw "Unknown mode '$Mode'. Use sender or receiver."
-}
 }
 
-# Direct invocation example (uncomment to enable auto-run):
-# if ($Mode -or $PathToZip) {
-#     Invoke-ClipboardZipTransfer -Mode $Mode -PathToZip $PathToZip -BaseClipboardLength $BaseClipboardLength -OutputPath $OutputPath -ClipboardFile $ClipboardFile
-# }
+if ($MyInvocation.InvocationName -ne '.') {
+    $callArgs = @{ BaseClipboardLength = $BaseClipboardLength }
+    if ($Mode)          { $callArgs.Mode          = $Mode }
+    if ($PathToFile)    { $callArgs.PathToFile    = $PathToFile }
+    if ($OutputPath)    { $callArgs.OutputPath    = $OutputPath }
+    if ($ClipboardFile) { $callArgs.ClipboardFile = $ClipboardFile }
+    Invoke-ClipboardFileTransfer @callArgs
+}
