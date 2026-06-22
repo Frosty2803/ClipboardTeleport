@@ -103,4 +103,3 @@ The test suite uses a file-backed clipboard provider, so it runs without modifyi
 
 - This script is designed for text clipboard transfer only.
 - Ensure the clipboard is not modified manually while the transfer is in progress.
-- If you need to share this repository, push the `README.md` and script to GitHub.
